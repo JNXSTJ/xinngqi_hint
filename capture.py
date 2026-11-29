@@ -43,6 +43,14 @@ user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int,
                                 ctypes.c_int, ctypes.c_int, wt.UINT]
 user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
 user32.SetForegroundWindow.argtypes = [wt.HWND]
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+kernel32.OpenProcess.restype = wt.HANDLE
+kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR,
+                                               ctypes.POINTER(wt.DWORD)]
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
 user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
 user32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
 
@@ -141,6 +149,21 @@ def client_rect(hwnd: int) -> Tuple[int, int, int, int]:
     return pt.x, pt.y, r.right - r.left, r.bottom - r.top
 
 
+def process_exe(pid: int) -> str:
+    """进程可执行文件名（如 AndroidEmulator.exe），用来分辨窗口属于谁。"""
+    h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(520)
+        size = wt.DWORD(520)
+        if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return buf.value.rsplit("\\", 1)[-1]
+        return ""
+    finally:
+        kernel32.CloseHandle(h)
+
+
 def list_windows(min_width: int = 120, min_height: int = 80) -> List[dict]:
     """列出所有可见的顶层窗口（过滤掉太小的工具窗口）。"""
     set_dpi_aware()
@@ -158,6 +181,7 @@ def list_windows(min_width: int = 120, min_height: int = 80) -> List[dict]:
             return True
         out.append({
             "hwnd": int(hwnd), "title": title, "pid": window_pid(hwnd),
+            "exe": process_exe(window_pid(hwnd)),
             "x": x, "y": y, "w": w, "h": h,
         })
         return True

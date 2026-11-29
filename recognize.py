@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""棋子识别：标定时从「开局标准局面」自动采集模板，运行时用 几何特征 + NCC + 字色 比对。
+"""棋子识别：标定时从「开局标准局面」自动采集模板，运行时用 判空判别 + 字色 + NCC。
 
-三步走：
-0. **有没有棋子**：棋子是一个圆盘，圆心亮、边缘一圈暗。用「中心亮 - 外圈暗」的
-   环形对比度判断，比直接比图稳（上一步高亮、皮肤深浅都不影响）。
+思路：
+0. **有没有棋子**：标定时我们知道哪 32 个位置有子、哪 58 个是空的，于是直接学一个
+   「棋子均值 − 空位均值」的判别方向（一维线性判别）。比手写几何特征稳得多：
+   换了皮肤、有光影渐变、河界写了字，都自动被这个方向吸收掉。
 1. **红还是黑**：很多棋子两边是同一个字（都是「车」），只能靠字色分。取棋子中心
    最暗的一撮笔画像素，看 R-(G+B)/2。
-2. **是哪个字**：在该颜色的 7 个模板里做归一化互相关（NCC），选最像的。
+2. **是哪个字**：在该颜色的模板里做归一化互相关（NCC），选最像的。
 """
 from __future__ import annotations
 
@@ -43,7 +44,7 @@ def start_board() -> List[Optional[str]]:
     return board
 
 
-# --------------------------------------------------------------------------- 几何特征
+# --------------------------------------------------------------------------- 基础特征
 
 def _radii() -> np.ndarray:
     """每个 patch 像素到中心的距离（单位：归一化棋盘的一格=50px）。"""
@@ -53,26 +54,20 @@ def _radii() -> np.ndarray:
 
 
 _RAD = _radii()
-CENTER_MASK = _RAD <= 0.30          # 棋子中心（含文字）
-INNER_MASK = (_RAD >= 0.20) & (_RAD <= 0.36)   # 圆盘内圈（应该是亮的）
-RING_MASK = (_RAD >= 0.40) & (_RAD <= 0.52)    # 圆盘边缘/外侧（应该是暗的）
+CENTER_MASK = _RAD <= 0.30
 
 
 def _as_patches(patches: np.ndarray) -> np.ndarray:
     return np.asarray(patches, dtype=np.float32).reshape(len(patches), bv.PATCH, bv.PATCH, 3)
 
 
-def disc_score(patches: np.ndarray) -> np.ndarray:
-    """圆盘几何分：中心亮、外圈暗 => 是棋子。空交叉点接近 0。"""
-    x = _as_patches(patches)
-    lum = x.mean(axis=3)
-    inner = lum[:, INNER_MASK].mean(axis=1)
-    ring = lum[:, RING_MASK].mean(axis=1)
-    return inner - ring
+def gray_vectors(patches: np.ndarray) -> np.ndarray:
+    """(n, PATCH*PATCH) 灰度向量，判空用。"""
+    return _as_patches(patches).mean(axis=3).reshape(len(patches), -1)
 
 
 def ink_redness(patches: np.ndarray) -> np.ndarray:
-    """字色偏红程度：只看棋子中心最暗的一撮笔画像素。"""
+    """字色偏红程度：只看棋子中心最暗的一撮笔画像素。红字明显为正，黑字接近 0。"""
     x = _as_patches(patches)
     lum = x.mean(axis=3)
     pix = lum[:, CENTER_MASK]
@@ -84,6 +79,15 @@ def ink_redness(patches: np.ndarray) -> np.ndarray:
     return (rr * w).sum(axis=1) / w.sum(axis=1)
 
 
+def disc_score(patches: np.ndarray) -> np.ndarray:
+    """圆盘几何分（中心亮-外圈暗）。只在没有判别模型时兜底用，调试图也用得上。"""
+    x = _as_patches(patches)
+    lum = x.mean(axis=3)
+    inner = lum[:, (_RAD >= 0.20) & (_RAD <= 0.36)].mean(axis=1)
+    ring = lum[:, (_RAD >= 0.40) & (_RAD <= 0.52)].mean(axis=1)
+    return inner - ring
+
+
 def _prep(mat: np.ndarray) -> np.ndarray:
     """整体去均值 + 单位化：对整体亮度不敏感。"""
     m = np.asarray(mat, dtype=np.float32)
@@ -92,32 +96,72 @@ def _prep(mat: np.ndarray) -> np.ndarray:
     return m / np.maximum(n, 1e-6)
 
 
+# --------------------------------------------------------------------------- 判空模型
+
+def occupancy_model(patches: np.ndarray, layout: Sequence[Optional[str]]):
+    """用「棋子均值 − 空位均值」学一维判别方向。
+
+    返回 (w, base, thr, margin)；分数 s = 灰度向量·w + base，s>thr 判为有子。
+    margin = 棋子最低分 − 空位最高分（>0 表示两类完全分开）。
+    """
+    g = gray_vectors(patches)
+    occ = [sq for sq, p in enumerate(layout) if p]
+    emp = [sq for sq, p in enumerate(layout) if not p]
+    if not occ or not emp:
+        raise ValueError("标定局面必须是「32 个棋子 + 58 个空位」，否则学不出判空模型")
+    m_occ = g[occ].mean(axis=0)
+    m_emp = g[emp].mean(axis=0)
+    w = m_occ - m_emp
+    n = float(np.linalg.norm(w))
+    if n < 1e-6:
+        raise ValueError("棋子和空位几乎一模一样，学不出判空模型（窗口/棋盘框可能选错了）")
+    w = w / n
+    base = -float(m_emp @ w)
+    s = g @ w + base
+    margin = float(s[occ].min() - s[emp].max())
+    if margin > 0:
+        thr = (float(s[occ].min()) + float(s[emp].max())) / 2.0
+    else:
+        thr = (float(np.median(s[occ])) + float(np.median(s[emp]))) / 2.0
+    return w.astype(np.float32), base, float(thr), margin
+
+
 # --------------------------------------------------------------------------- 模板
 
 class TemplateSet:
-    """棋子模板。vectors 每行一个模板（已归一化向量）。"""
+    """棋子模板 + 判空模型。"""
 
     def __init__(self, labels: Sequence[str], vectors: np.ndarray, empty: np.ndarray,
-                 red_thr: float = 0.0, color_sep: float = 0.0, disc_thr: float = 0.0) -> None:
+                 red_thr: float = 0.0, color_sep: float = 0.0,
+                 occ_w: Optional[np.ndarray] = None, occ_base: float = 0.0,
+                 occ_thr: float = 0.0, occ_margin: float = 0.0) -> None:
         self.labels = [str(x) for x in labels]
         self.vectors = np.asarray(vectors, dtype=np.float32)
         self.empty = np.asarray(empty, dtype=np.float32)
         self.red_thr = float(red_thr)
         self.color_sep = float(color_sep)
-        self.disc_thr = float(disc_thr)
+        self.occ_w = None if occ_w is None else np.asarray(occ_w, dtype=np.float32)
+        self.occ_base = float(occ_base)
+        self.occ_thr = float(occ_thr)
+        self.occ_margin = float(occ_margin)
 
     def save(self, path: str) -> None:
-        np.savez_compressed(path, labels=np.array(self.labels),
-                            vectors=self.vectors, empty=self.empty,
-                            meta=np.array([self.red_thr, self.color_sep, self.disc_thr],
-                                          dtype=np.float32))
+        d = dict(labels=np.array(self.labels), vectors=self.vectors, empty=self.empty,
+                 meta=np.array([self.red_thr, self.color_sep], dtype=np.float32),
+                 occ_meta=np.array([self.occ_base, self.occ_thr, self.occ_margin], dtype=np.float32))
+        if self.occ_w is not None:
+            d["occ_w"] = self.occ_w
+        np.savez_compressed(path, **d)
 
     @classmethod
     def load(cls, path: str) -> "TemplateSet":
         d = np.load(path, allow_pickle=False)
-        meta = d["meta"] if "meta" in d else np.zeros(3, dtype=np.float32)
+        meta = d["meta"] if "meta" in d else np.zeros(2, dtype=np.float32)
+        om = d["occ_meta"] if "occ_meta" in d else np.zeros(3, dtype=np.float32)
         return cls(d["labels"], d["vectors"], d["empty"],
-                   float(meta[0]), float(meta[1]), float(meta[2]))
+                   float(meta[0]), float(meta[1]),
+                   d["occ_w"] if "occ_w" in d else None,
+                   float(om[0]), float(om[1]), float(om[2]))
 
 
 def harvest(frames: Sequence[np.ndarray], views: Sequence[bv.BoardView],
@@ -127,21 +171,18 @@ def harvest(frames: Sequence[np.ndarray], views: Sequence[bv.BoardView],
     acc: Dict[str, List[np.ndarray]] = {}
     empty_acc: List[np.ndarray] = []
     red_of: Dict[str, List[float]] = {}
-    disc_occ: List[float] = []
-    disc_emp: List[float] = []
+    all_patches: List[np.ndarray] = []
 
     for frame, view in zip(frames, views):
         patches = view.patches(frame)
+        all_patches.append(patches)
         red = ink_redness(patches)
-        disc = disc_score(patches)
         for sq, piece in enumerate(layout):
             if piece is None:
                 empty_acc.append(patches[sq])
-                disc_emp.append(float(disc[sq]))
             else:
                 acc.setdefault(piece, []).append(patches[sq])
                 red_of.setdefault(piece, []).append(float(red[sq]))
-                disc_occ.append(float(disc[sq]))
     if not acc or not empty_acc:
         raise ValueError("标定样本里没有棋子或空交叉点，请检查棋盘框是否选对")
 
@@ -161,20 +202,22 @@ def harvest(frames: Sequence[np.ndarray], views: Sequence[bv.BoardView],
     else:
         color_sep, red_thr = 0.0, 0.0
 
-    # 圆盘阈值：32 个棋子得分 与 58 个空位得分 的中间值
-    disc_thr = (float(np.mean(disc_occ)) + float(np.mean(disc_emp))) / 2.0
-    return TemplateSet(labels, np.stack(vectors), empty_vec, red_thr, color_sep, disc_thr)
+    occ_w, occ_base, occ_thr, occ_margin = occupancy_model(all_patches[0], layout)
+    return TemplateSet(labels, np.stack(vectors), empty_vec, red_thr, color_sep,
+                       occ_w, occ_base, occ_thr, occ_margin)
 
 
 class Recognizer:
     """把 90 个小图分类成棋子（或空）。"""
 
     MIN_COLOR_SEP = 5.0
+    MIN_OCC_MARGIN = 120.0        # 低于这个分离度，说明皮肤/对齐有问题
 
     def __init__(self, templates: TemplateSet, min_score: float = 0.25) -> None:
         self.t = templates
         self.min_score = min_score
         self.use_color = templates.color_sep >= self.MIN_COLOR_SEP
+        self.use_occ_model = templates.occ_w is not None
 
         self.by_color: Dict[str, Tuple[List[str], np.ndarray]] = {}
         for name, chars in (("red", RED), ("black", BLACK)):
@@ -193,13 +236,18 @@ class Recognizer:
                 axis=0, keepdims=True))[0] for c in self.all_cls
         ])
 
-    # ------------------------------------------------------------------ 识别
+    def occupancy(self, patches: np.ndarray) -> np.ndarray:
+        """每格「像不像棋子」的分数。"""
+        if self.use_occ_model:
+            return gray_vectors(patches) @ self.t.occ_w + self.t.occ_base
+        return disc_score(patches)
+
     def classify(self, patches: np.ndarray) -> Tuple[List[Optional[str]], dict]:
         """返回 (90 格棋盘, 诊断信息)。棋盘是「图像视角」。"""
         p = _prep(patches)
         red = ink_redness(patches)
-        disc = disc_score(patches)
         s_empty = p @ self.t.empty
+        s_occ = self.occupancy(patches)
         n = len(p)
 
         best_cls: List[Optional[str]] = [None] * n
@@ -224,19 +272,19 @@ class Recognizer:
         else:
             fill(np.ones(n, dtype=bool), self.all_cls, self.all_vecs)
 
-        # 有子 = 圆盘几何分够高；同时 NCC 不能太低（避免把高亮的方框当棋子）
-        occupied = disc > self.t.disc_thr
+        thr = self.t.occ_thr
+        occupied = s_occ > thr
         board: List[Optional[str]] = []
         for sq in range(n):
             if occupied[sq] and best_score[sq] >= self.min_score:
                 board.append(best_cls[sq])
-            elif occupied[sq] and best_score[sq] < self.min_score:
+            elif occupied[sq]:
                 board.append("?")          # 有子但认不出，交给上层处理
             else:
                 board.append(None)
 
         diag = {"score": best_score, "second": second_score, "empty": s_empty,
-                "red": red, "disc": disc, "disc_thr": self.t.disc_thr}
+                "red": red, "occ": s_occ, "occ_thr": thr, "disc": s_occ}
         return board, diag
 
 

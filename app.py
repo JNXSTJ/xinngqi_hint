@@ -129,26 +129,46 @@ class App:
         self.root.bind("<F9>", lambda e: self.force_reinit())
 
     # ------------------------------------------------------------------ 窗口
+    #: 列表里要过滤掉的窗口标题（自己这个面板、以及跑着本程序的宿主编排窗口）
+    IGNORE_TITLES = ("智能提示", "DeepSeek Harness")
+    #: 猜「哪个是游戏窗口」时用的关键字，命中越多越靠前
+    GAME_HINTS = ("象棋", "模拟器", "投屏", "scrcpy", "mumu", "雷电", "应用宝",
+                  "手游", "引擎", "夜神", "bluestacks", "远程", "mirror")
+
     def refresh_windows(self) -> None:
-        wins = capture.list_windows()
-        titles = [f'{w["title"]}   [{w["w"]}×{w["h"]}]' for w in wins]
+        me = os.getpid()
+        wins = [w for w in capture.list_windows()
+                if w["pid"] != me and not any(k in w["title"] for k in self.IGNORE_TITLES)]
         self._wins = wins
+        titles = [f'{w["title"]}   [{w["w"]}×{w["h"]}] {w.get("exe", "")}'.strip() for w in wins]
         self.win_box["values"] = titles
-        # 优先选中上次用的窗口
+        if not titles:
+            self.set_status("没找到可截图的窗口。先把游戏窗口打开。")
+            return
+
+        # 优先选上次用的那个窗口
         want = self.profile.window_title if self.profile else ""
-        chosen = 0
+        chosen = -1
         if want:
             for i, w in enumerate(wins):
                 if want in w["title"]:
                     chosen = i
                     break
-        else:
+        if chosen < 0:
+            # 否则按关键字打分猜一个（python.exe 这类自己人的窗口要压下去）
+            best, best_score = 0, -1
             for i, w in enumerate(wins):
-                if any(k in w["title"] for k in ("象棋", "scrcpy", "MuMu", "雷电", "模拟器", "手机")):
-                    chosen = i
-                    break
-        if titles:
-            self.win_box.current(chosen)
+                t = w["title"].lower()
+                sc = sum(1 for k in self.GAME_HINTS if k in t)
+                if w.get("exe", "").lower() in ("python.exe", "pythonw.exe"):
+                    sc -= 5
+                if sc > best_score:
+                    best, best_score = i, sc
+            chosen = best
+        self.win_box.current(chosen)
+        w = wins[chosen]
+        self.set_status(f"已选窗口：{w['title']}  [{w['w']}×{w['h']}]。"
+                        f"如果不对，请在下拉框里自己选。")
 
     def selected_window(self) -> Optional[dict]:
         idx = self.win_box.current()
@@ -162,6 +182,11 @@ class App:
             return
         try:
             self.templates = rc.TemplateSet.load(pf.TEMPLATE_PATH)
+            if self.templates.occ_w is None:
+                # 老格式的标定文件没有判空模型，识别会不稳，直接要求重标
+                self.templates = None
+                self.set_status("标定数据是旧格式，请重新点【① 标定棋盘】。")
+                return
             self.recognizer = rc.Recognizer(self.templates)
             if self.profile:
                 self.set_status(f"已加载标定数据（{'翻转棋盘' if self.profile.flipped else '正常棋盘'}）")
@@ -208,15 +233,30 @@ class App:
 
         errors = result["errors"]
         view = result["view"]          # 自动吸附后的框
+        margin = float(result.get("occ_margin", 0.0))
+        sep = float(result.get("color_sep", 0.0))
+        debug_path = os.path.join(pf.DATA_DIR, "debug_calibration.png")
+        marks = {sq: "✗" for sq in range(90) if result["layout"][sq] != result["board"][sq]}
+        debugviz.annotate(frames[-1], view, result["board"], marks or None, debug_path)
+
+        problems = []
         if errors:
-            marks = {sq: "✗" for sq in range(90) if result["layout"][sq] != result["board"][sq]}
-            debugviz.annotate(frames[-1], view, result["board"], marks,
-                              os.path.join(pf.DATA_DIR, "debug_calibration.png"))
+            problems.append(f"开局局面有 {errors} 个格子没认对")
+        if margin <= 0:
+            problems.append("「棋子 / 空位」两类完全分不开，判空模型失效")
+        elif margin < rc.Recognizer.MIN_OCC_MARGIN:
+            problems.append(f"判空分离度偏低（{margin:.0f}）")
+        if sep < 5:
+            problems.append(f"红黑字色几乎一样（{sep:.0f}）")
+        if problems:
             ok = messagebox.askyesno(
-                "识别不完全正确",
-                f"开局局面有 {errors} 个格子没认对。\n"
-                f"常见原因：棋盘框没贴紧、画面没停在标准开局、棋子动画还没结束。\n\n"
-                f"已经存了一张标注图 data/debug_calibration.png。\n仍要保存这次标定吗？")
+                "标定可疑",
+                "\n".join("· " + p for p in problems) +
+                "\n\n最常见的原因：\n"
+                "1. 画面没有停在【标准开局局面】（残局、中局、有弹窗都不行）；\n"
+                "2. 棋盘框没贴住最外圈线；\n"
+                "3. 游戏窗口选错了。\n\n"
+                f"已存标注图：{debug_path}\n仍要保存这次标定吗？")
             if not ok:
                 return
 
@@ -233,8 +273,7 @@ class App:
         self.templates = result["templates"]
         self.recognizer = rc.Recognizer(self.templates)
         self.set_status(f"标定完成：{'翻转' if result['flipped'] else '正常'}棋盘，"
-                        f"字色差 {result['color_sep']:.0f}，圆盘阈值 {result['disc_thr']:.0f}。"
-                        f"点『开始提示』。")
+                        f"判空分离度 {margin:.0f}，字色差 {sep:.0f}。点『② 开始提示』。")
         debugviz.annotate(frames[-1], view, result["board"], None,
                           os.path.join(pf.DATA_DIR, "debug_calibration.png"))
 
@@ -293,6 +332,14 @@ class App:
             self.set_status("棋盘框超出窗口（窗口被缩放/移动了？），请重新标定。")
             return
         visual, diag = self.recognizer.classify(view.patches(frame))
+        n_piece = sum(1 for p in visual if p)
+        if n_piece > 34:
+            self.set_status(f"识别到 {n_piece} 个棋子，但象棋最多 32 个 —— 多半是窗口或棋盘框选错了。"
+                            f"重新点【① 标定棋盘】。")
+            return
+        if n_piece == 0:
+            self.set_status("一个棋子都没看到：窗口被挡住了？还是棋盘框不对？")
+            return
         if "?" in visual:
             bad = visual.count("?")
             self.set_status(f"有 {bad} 个棋子没认出来（可能是动画/遮挡）。可点『看识别图』排查。")

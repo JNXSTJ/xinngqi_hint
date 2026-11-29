@@ -2,8 +2,8 @@
 """标定流程：给一张「标准开局」截图 + 棋盘框，自动生成棋子模板。
 
 1. **朝向**：我方执黑时很多 App 会把棋盘转 180°，两种都试，取识别正确率高的；
-2. **微调**：按「32 个棋子位置的圆盘分最高、58 个空位最低」把框再磨一下；
-3. **采模板**：开局 32 子 → 14 类棋子模板，顺便算出字色阈值、圆盘阈值。
+2. **微调**：按「32 个棋子位置最像棋子、58 个空位最像空位」把框再磨一下；
+3. **采模板**：开局 32 子 → 14 类棋子模板 + 判空判别模型 + 字色阈值。
 """
 from __future__ import annotations
 
@@ -21,13 +21,23 @@ def _layout_for(flipped: bool) -> List[Optional[str]]:
 
 def _align_score(frame: np.ndarray, view: bv.BoardView,
                  occ: Sequence[int], emp: Sequence[int]) -> float:
-    d = rc.disc_score(view.patches(frame))
-    return float(np.mean(d[occ]) - np.mean(d[emp]))
+    """对齐打分：在这个框下，「棋子最低分 − 空位最高分」能拉开多少。
+
+    越贴合的框，32 个棋子越像棋子、58 个空位越像空位，这个间隔就越大。
+    """
+    layout: List[Optional[str]] = [None] * 90
+    for sq in occ:
+        layout[sq] = "P"
+    try:
+        _, _, _, margin = rc.occupancy_model(view.patches(frame), layout)
+    except Exception:  # noqa: BLE001
+        return -1e9
+    return margin
 
 
 def refine_view(frame: np.ndarray, view: bv.BoardView,
                 layout: Sequence[Optional[str]], rounds: int = 2) -> Tuple[bv.BoardView, float]:
-    """按「棋子位置圆盘分最高」微调框（坐标下降，幅度很小，只做打磨）。"""
+    """按「棋子最像棋子、空位最像空位」微调框（坐标下降，幅度很小，只做打磨）。"""
     occ = [sq for sq, p in enumerate(layout) if p]
     emp = [sq for sq, p in enumerate(layout) if not p]
     best_v = view
@@ -59,7 +69,7 @@ def try_orientation(frames: Sequence[np.ndarray], view: bv.BoardView,
 
 
 def calibrate(frames: Sequence[np.ndarray], view: bv.BoardView) -> dict:
-    """返回 {"templates","flipped","errors","board","layout","view","color_sep","disc_thr"}。"""
+    """返回 {"templates","flipped","errors","board","layout","view","occ_margin","color_sep"}。"""
     if not frames:
         raise ValueError("没有截图")
 
@@ -94,7 +104,8 @@ def calibrate(frames: Sequence[np.ndarray], view: bv.BoardView) -> dict:
         "layout": extra["layout"],
         "view": cand,
         "align_score": -neg_score,
+        "occ_margin": ts.occ_margin,
         "color_sep": ts.color_sep,
-        "disc_thr": ts.disc_thr,
+        "occ_thr": ts.occ_thr,
         "orientation_info": info,
     }

@@ -82,7 +82,7 @@ def main() -> int:
 
     res = calibration.calibrate(frames, view)
     print(f"标定: 翻转={res['flipped']} 错={res['errors']} 字色差={res['color_sep']:.0f} "
-          f"圆盘阈值={res['disc_thr']:.0f}")
+          f"判空分离度={res['occ_margin']:.0f}")
     rec = rc.Recognizer(res["templates"])
     ok = res["errors"] == 0
 
